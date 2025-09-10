@@ -1,0 +1,240 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test-backend-lumen:
+    runs-on: ubuntu-latest
+    
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: rootpassword
+          MYSQL_DATABASE: energex_test_db
+          MYSQL_USER: energex_user
+          MYSQL_PASSWORD: energex_password
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
+      
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=3
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.1'
+        extensions: mbstring, dom, fileinfo, mysql, redis
+        coverage: xdebug
+
+    - name: Get Composer Cache Directory
+      id: composer-cache
+      run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+    - name: Cache Composer dependencies
+      uses: actions/cache@v3
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+        restore-keys: ${{ runner.os }}-composer-
+
+    - name: Install Composer dependencies
+      working-directory: ./backend-lumen
+      run: composer install --prefer-dist --no-progress
+
+    - name: Copy environment file
+      working-directory: ./backend-lumen
+      run: cp env.example .env
+
+    - name: Generate application key
+      working-directory: ./backend-lumen
+      run: php artisan key:generate
+
+    - name: Run database migrations
+      working-directory: ./backend-lumen
+      run: php artisan migrate --force
+
+    - name: Run PHPUnit tests
+      working-directory: ./backend-lumen
+      run: ./vendor/bin/phpunit --coverage-clover coverage.xml
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./backend-lumen/coverage.xml
+        flags: backend-lumen
+        name: backend-lumen-coverage
+
+  test-backend-nodejs:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: backend-nodejs/package-lock.json
+
+    - name: Install dependencies
+      working-directory: ./backend-nodejs
+      run: npm ci
+
+    - name: Run linting
+      working-directory: ./backend-nodejs
+      run: npm run lint
+
+    - name: Run tests
+      working-directory: ./backend-nodejs
+      run: npm test -- --coverage
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./backend-nodejs/coverage/lcov.info
+        flags: backend-nodejs
+        name: backend-nodejs-coverage
+
+  test-frontend-react:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: frontend-react/package-lock.json
+
+    - name: Install dependencies
+      working-directory: ./frontend-react
+      run: npm ci
+
+    - name: Run linting
+      working-directory: ./frontend-react
+      run: npm run lint
+
+    - name: Run tests
+      working-directory: ./frontend-react
+      run: npm test -- --coverage --watchAll=false
+
+    - name: Build application
+      working-directory: ./frontend-react
+      run: npm run build
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./frontend-react/coverage/lcov.info
+        flags: frontend-react
+        name: frontend-react-coverage
+
+  build-and-push:
+    needs: [test-backend-lumen, test-backend-nodejs, test-frontend-react]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+
+    - name: Build and push Lumen API image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./backend-lumen
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-lumen:${{ github.sha }}
+        labels: ${{ steps.meta.outputs.labels }}
+
+    - name: Build and push Node.js Cache image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./backend-nodejs
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-nodejs:${{ github.sha }}
+        labels: ${{ steps.meta.outputs.labels }}
+
+    - name: Build and push React Frontend image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./frontend-react
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-react:${{ github.sha }}
+        labels: ${{ steps.meta.outputs.labels }}
+
+  security-scan:
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-lumen:${{ github.sha }}
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [build-and-push, security-scan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Deploy to staging
+      run: |
+        echo "Deploying to staging environment..."
+        # Add your deployment commands here
+        # For example: kubectl apply -f k8s/staging/
+        # or docker-compose -f docker-compose.staging.yml up -d

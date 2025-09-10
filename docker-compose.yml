@@ -1,0 +1,119 @@
+version: '3.8'
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: energex-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: energex_db
+      MYSQL_USER: energex_user
+      MYSQL_PASSWORD: energex_password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d
+    networks:
+      - energex-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: energex-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - energex-network
+
+  lumen-api:
+    build:
+      context: ./backend-lumen
+      dockerfile: Dockerfile
+    container_name: energex-lumen-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=production
+      - DB_HOST=mysql
+      - DB_DATABASE=energex_db
+      - DB_USERNAME=energex_user
+      - DB_PASSWORD=energex_password
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JWT_SECRET=your-super-secret-jwt-key-change-in-production
+    depends_on:
+      - mysql
+      - redis
+    volumes:
+      - ./backend-lumen:/var/www/html
+    networks:
+      - energex-network
+
+  nodejs-cache:
+    build:
+      context: ./backend-nodejs
+      dockerfile: Dockerfile
+    container_name: energex-nodejs-cache
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - MYSQL_HOST=mysql
+      - MYSQL_DATABASE=energex_db
+      - MYSQL_USER=energex_user
+      - MYSQL_PASSWORD=energex_password
+    depends_on:
+      - mysql
+      - redis
+    volumes:
+      - ./backend-nodejs:/app
+    networks:
+      - energex-network
+
+  react-frontend:
+    build:
+      context: ./frontend-react
+      dockerfile: Dockerfile
+    container_name: energex-react-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000
+      - REACT_APP_CACHE_API_URL=http://localhost:3001
+    depends_on:
+      - lumen-api
+      - nodejs-cache
+    networks:
+      - energex-network
+
+  nginx:
+    image: nginx:alpine
+    container_name: energex-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf
+    depends_on:
+      - lumen-api
+      - nodejs-cache
+      - react-frontend
+    networks:
+      - energex-network
+
+volumes:
+  mysql_data:
+  redis_data:
+
+networks:
+  energex-network:
+    driver: bridge
